@@ -6,7 +6,7 @@
 
 namespace pif {
 
-    // Shows the injection status as a tag in front of module.prop's description.
+    // Shows the injection status in the "Pif:" field of module.prop's description.
     // Everything else in the file belongs to JerryManager and is left untouched.
     class ModuleProp {
     public:
@@ -35,6 +35,7 @@ namespace pif {
 
         std::string moduleDir_;
         std::string propPath_;
+        std::string statusPath_;
         std::string updateFlagPath_;
         std::string scriptOnlyFlagPath_;
         std::mutex mutex_;
