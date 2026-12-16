@@ -1,9 +1,12 @@
 #include "zygisk.hpp"
+#include "module_prop.hpp"
 #include "pif_config.hpp"
 #include "property_virtualizer.hpp"
 
 #include <algorithm>
 #include <android/log.h>
+#include <atomic>
+#include <fcntl.h>
 #include <jni.h>
 #include <string>
 #include <string_view>
@@ -11,28 +14,46 @@
 #include <sys/system_properties.h>
 #include <sys/time.h>
 #include <unistd.h>
-#include <fcntl.h>
 #include <vector>
-#include <cstdio>
 
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, "PIF", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "PIF", __VA_ARGS__)
 
-#define DEX_PATH "/data/adb/modules/JerryManager/dex/classes.dex"
-#define DEFAULT_PIF "/data/adb/modules/JerryManager/pif.prop"
+#define MODULE_DIR "/data/adb/modules/JerryManager"
+#define DEX_PATH MODULE_DIR "/dex/classes.dex"
+#define DEFAULT_PIF MODULE_DIR "/pif.prop"
 #define CUSTOM_PIF "/data/adb/pif.prop"
+#define SCRIPT_ONLY_FLAG "/data/adb/pif_script_only"
 
 #define VENDING_PACKAGE "com.android.vending"
 #define DROIDGUARD_PACKAGE "com.google.android.gms.unstable"
 
 namespace {
 
-constexpr uint8_t COMMAND_LOAD_PAYLOAD = 1;
+constexpr uint8_t COMMAND_BOOT_INIT = 1;
+constexpr uint8_t COMMAND_LOAD_PAYLOAD = 2;
 constexpr int PAYLOAD_TIMEOUT_MS = 5000;
+
+enum class TargetProcess : uint8_t {
+    GmsUnstable = 1,
+    Vending = 2,
+};
+
+enum class InjectResult : uint8_t {
+    Failure = 0,
+    Success = 1,
+    Skipped = 2,
+};
 
 JNIEnv *gEnv = nullptr;
 pif::Config gConfig;
 std::vector<uint8_t> gDexBytes;
+std::atomic<bool> gGmsVirtualizerFailed{false};
+
+pif::ModuleProp &moduleProp() {
+    static pif::ModuleProp instance(MODULE_DIR, SCRIPT_ONLY_FLAG);
+    return instance;
+}
 
 
 ssize_t xread(int fd, void *buffer, size_t countToRead) {
@@ -287,18 +308,33 @@ void injectDex() {
     gEnv->DeleteLocalRef(classLoaderClass);
 }
 
-bool requestPayload(int fd) {
+void syncBootModuleProp(int fd) {
+    if (fd < 0) {
+        return;
+    }
+
+    applySocketTimeout(fd);
+    if (writeExact(fd, &COMMAND_BOOT_INIT, sizeof(COMMAND_BOOT_INIT))) {
+        bool ack = false;
+        (void) readExact(fd, &ack, sizeof(ack));
+    }
+    close(fd);
+}
+
+bool requestPayload(int fd, TargetProcess target) {
     if (fd < 0) {
         return false;
     }
 
     applySocketTimeout(fd);
 
+    const uint8_t targetByte = static_cast<uint8_t>(target);
     bool ok = writeExact(fd, &COMMAND_LOAD_PAYLOAD, sizeof(COMMAND_LOAD_PAYLOAD));
+    ok = ok && writeExact(fd, &targetByte, sizeof(targetByte));
+
     bool companionOk = false;
     ok = ok && readExact(fd, &companionOk, sizeof(companionOk));
     if (!ok || !companionOk) {
-        close(fd);
         return false;
     }
 
@@ -309,7 +345,6 @@ bool requestPayload(int fd) {
         gDexBytes.clear();
     }
 
-    close(fd);
     if (!ok) {
         gDexBytes.clear();
         gConfig = {};
@@ -318,21 +353,60 @@ bool requestPayload(int fd) {
     return true;
 }
 
+void reportInjectResult(int fd, InjectResult result) {
+    if (fd < 0) {
+        return;
+    }
+
+    const uint8_t resultByte = static_cast<uint8_t>(result);
+    if (writeExact(fd, &resultByte, sizeof(resultByte))) {
+        bool ack = false;
+        (void) readExact(fd, &ack, sizeof(ack));
+    }
+}
+
 void companion(int fd) {
     applySocketTimeout(fd);
 
-    bool ok = true;
     uint8_t command = 0;
-    ok = ok && readExact(fd, &command, sizeof(command));
-    ok = ok && command == COMMAND_LOAD_PAYLOAD;
+    if (!readExact(fd, &command, sizeof(command))) {
+        return;
+    }
+
+    auto &modProp = moduleProp();
+
+    if (command == COMMAND_BOOT_INIT) {
+        gGmsVirtualizerFailed.store(false, std::memory_order_relaxed);
+        const bool synced = modProp.syncInitialStatus();
+        writeExact(fd, &synced, sizeof(synced));
+        return;
+    }
+
+    if (command != COMMAND_LOAD_PAYLOAD) {
+        const bool ok = false;
+        writeExact(fd, &ok, sizeof(ok));
+        return;
+    }
+
+    uint8_t rawTarget = 0;
+    if (!readExact(fd, &rawTarget, sizeof(rawTarget))) {
+        return;
+    }
+    const auto target = static_cast<TargetProcess>(rawTarget);
+
+    if (modProp.isScriptOnly()) {
+        gGmsVirtualizerFailed.store(false, std::memory_order_relaxed);
+        modProp.update(pif::ModuleProp::Status::ScriptOnly);
+        const bool ok = false;
+        writeExact(fd, &ok, sizeof(ok));
+        return;
+    }
 
     std::vector<uint8_t> propBytes;
     std::vector<uint8_t> dexBytes;
     pif::Config config;
 
-    if (ok) {
-        ok = loadPropBytes(propBytes);
-    }
+    bool ok = loadPropBytes(propBytes);
     if (ok) {
         const std::string_view propView(reinterpret_cast<const char *>(propBytes.data()), propBytes.size());
         config = pif::parseConfig(propView);
@@ -341,19 +415,55 @@ void companion(int fd) {
         ok = readFileBytes(DEX_PATH, dexBytes);
     }
 
-    writeExact(fd, &ok, sizeof(ok));
     if (!ok) {
+        modProp.update(pif::ModuleProp::Status::InjectFailure);
+        writeExact(fd, &ok, sizeof(ok));
         return;
     }
 
-    ok = writeConfig(fd, config);
+    ok = writeExact(fd, &ok, sizeof(ok));
+    ok = ok && writeConfig(fd, config);
     if (ok && config.needsDex()) {
         ok = writeVector(fd, dexBytes);
     }
 
     if (!ok) {
         LOGE("[COMPANION] failed to send payload");
+        modProp.update(pif::ModuleProp::Status::InjectFailure);
+        return;
     }
+
+    uint8_t rawResult = static_cast<uint8_t>(InjectResult::Failure);
+    if (!readExact(fd, &rawResult, sizeof(rawResult))) {
+        LOGE("[COMPANION] failed to read injection result");
+        modProp.update(pif::ModuleProp::Status::InjectFailure);
+        return;
+    }
+
+    const auto result = static_cast<InjectResult>(rawResult);
+    if (result == InjectResult::Failure) {
+        if (target == TargetProcess::GmsUnstable) {
+            gGmsVirtualizerFailed.store(true, std::memory_order_relaxed);
+        }
+        modProp.update(pif::ModuleProp::Status::InjectFailure);
+    } else if (result == InjectResult::Success) {
+        if (target == TargetProcess::GmsUnstable) {
+            gGmsVirtualizerFailed.store(false, std::memory_order_relaxed);
+            modProp.update(pif::ModuleProp::Status::InjectSuccess);
+        } else if (!gGmsVirtualizerFailed.load(std::memory_order_relaxed)) {
+            modProp.update(pif::ModuleProp::Status::InjectSuccess);
+        } else {
+            modProp.update(pif::ModuleProp::Status::InjectFailure);
+        }
+    } else {
+        if (target == TargetProcess::GmsUnstable) {
+            gGmsVirtualizerFailed.store(false, std::memory_order_relaxed);
+        }
+        modProp.syncCurrentStatus();
+    }
+
+    const bool ack = true;
+    writeExact(fd, &ack, sizeof(ack));
 }
 
 }
@@ -375,11 +485,6 @@ public:
         gDexBytes.clear();
 
         if (!args) {
-            api->setOption(DLCLOSE_MODULE_LIBRARY);
-            return;
-        }
-
-        if (access("/data/adb/pif_script_only", F_OK) == 0) {
             api->setOption(DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -416,15 +521,40 @@ public:
             return;
         }
 
-        payloadLoaded = requestPayload(api->connectCompanion());
+        const TargetProcess target = isGmsUnstable ? TargetProcess::GmsUnstable : TargetProcess::Vending;
+        const int companionFd = api->connectCompanion();
+        payloadLoaded = requestPayload(companionFd, target);
         if (!payloadLoaded) {
+            if (companionFd >= 0) {
+                close(companionFd);
+            }
             api->setOption(DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
-        if (isGmsUnstable && gConfig.spoofProps && !pif::property_virtualizer::install(gConfig)) {
-            LOGE("[PROP-VIRT] unavailable; property spoofing disabled for this process");
+        InjectResult injectResult = InjectResult::Skipped;
+        if (isGmsUnstable) {
+            bool propVirtOk = true;
+            if (gConfig.spoofProps) {
+                propVirtOk = pif::property_virtualizer::install(gConfig);
+                if (!propVirtOk) {
+                    LOGE("[PROP-VIRT] unavailable; property spoofing disabled for this process");
+                }
+            }
+            const bool hasWork = gConfig.spoofProps || gConfig.spoofBuild || gConfig.needsDex();
+            if (!propVirtOk) {
+                injectResult = InjectResult::Failure;
+            } else if (hasWork) {
+                injectResult = InjectResult::Success;
+            }
+        } else if (isVending) {
+            if (gConfig.spoofVendingBuild || gConfig.spoofVendingSdk) {
+                injectResult = InjectResult::Success;
+            }
         }
+
+        reportInjectResult(companionFd, injectResult);
+        close(companionFd);
     }
 
     void postAppSpecialize(const AppSpecializeArgs *args) override {
@@ -455,6 +585,7 @@ public:
     }
 
     void preServerSpecialize(ServerSpecializeArgs *args) override {
+        syncBootModuleProp(api->connectCompanion());
         api->setOption(DLCLOSE_MODULE_LIBRARY);
     }
 
