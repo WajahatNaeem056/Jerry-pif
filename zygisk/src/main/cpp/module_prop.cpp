@@ -92,8 +92,8 @@ namespace pif {
         std::string_view labelFor(ModuleProp::Status status) {
             switch (status) {
                 case ModuleProp::Status::ScriptOnly: return kScriptOnly;
-                case ModuleProp::Status::InjectSuccess: return "Working ✅";
-                case ModuleProp::Status::InjectFailure: return "Not Working ❌";
+                case ModuleProp::Status::InjectSuccess: return "Working";
+                case ModuleProp::Status::InjectFailure: return "Not Working";
                 case ModuleProp::Status::Updated: return kReboot;
                 case ModuleProp::Status::Default: break;
             }
